@@ -4,6 +4,36 @@ import sqlite3
 from typing import Iterator
 
 
+def build_chat_messages(
+    history: list[dict[str, str]],
+    facts: list[str],
+    user_text: str,
+) -> list[dict[str, str]]:
+    """Собрать сообщения для Chat Completions из памяти бота.
+
+    Долгая память (факты) уходит в системный промпт, короткая память
+    (последние сообщения диалога) — в стандартный контекст user/assistant.
+    """
+    if history and history[-1]["role"] == "user" and history[-1]["content"] == user_text:
+        history = history[:-1]
+
+    system_parts = [
+        "Ты — дружелюбный Telegram-бот с памятью. Отвечай на русском, "
+        "кратко и по делу, учитывая контекст диалога."
+    ]
+    if facts:
+        system_parts.append("Долгосрочные факты о пользователе:")
+        system_parts.extend(f"- {fact}" for fact in facts)
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": "\n".join(system_parts)}
+    ]
+    messages.extend(
+        {"role": item["role"], "content": item["content"]} for item in history
+    )
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
 class MemoryStore:
     def __init__(self, database_path: str | Path, short_memory_limit: int = 12) -> None:
         if short_memory_limit < 1:
@@ -128,3 +158,22 @@ class MemoryStore:
                 (user_id, content.strip()),
             )
         return cursor.rowcount == 1
+
+    def forget_fact_by_index(self, user_id: int, index: int) -> str | None:
+        """Удалить факт по номеру (1-based, как в выводе /memory)."""
+        if index < 1:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT id, content FROM facts
+                WHERE user_id = ?
+                ORDER BY id
+                LIMIT 1 OFFSET ?
+                """,
+                (user_id, index - 1),
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute("DELETE FROM facts WHERE id = ?", (row["id"],))
+        return row["content"]

@@ -6,7 +6,8 @@ from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from memory import MemoryStore
+from llm import LLMClient
+from memory import MemoryStore, build_chat_messages
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -17,6 +18,13 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+
+
+NO_LLM_RESPONSE = (
+    "Запомнил в короткой памяти. Чтобы я отвечал осмысленно, задайте "
+    "OPENAI_API_KEY в .env. Сохранить это надолго: /remember <факт>. "
+    "Посмотреть память: /memory."
+)
 
 
 def build_memory_text(store: MemoryStore, user_id: int) -> str:
@@ -34,7 +42,8 @@ def build_memory_text(store: MemoryStore, user_id: int) -> str:
 
     sections.append("\nДолгая память (сохранённые факты):")
     if facts:
-        sections.extend(f"- {fact}" for fact in facts)
+        sections.extend(f"{number}. {fact}" for number, fact in enumerate(facts, start=1))
+        sections.append("\nУдалить факт: /forget <номер> или /forget <точный текст>")
     else:
         sections.append("Пока пуста. Добавьте факт командой /remember.")
 
@@ -61,12 +70,12 @@ def _truncate_telegram_text(text: str, max_units: int) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message is not None:
         await update.effective_message.reply_text(
-            "Привет! Я сохраняю недавние сообщения в короткую память, "
-            "а важные факты — в долгую.\n\n"
-            "Обычное сообщение — добавить в короткую память.\n"
+            "Привет! Я отвечаю с учётом нашей переписки и помню важные "
+            "факты о вас.\n\n"
+            "Обычное сообщение — поговорить со мной.\n"
             "/remember <факт> — сохранить факт надолго.\n"
             "/memory — посмотреть обе памяти.\n"
-            "/forget <факт> — удалить сохранённый факт."
+            "/forget <номер или текст> — удалить сохранённый факт."
         )
 
 
@@ -103,13 +112,23 @@ async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None or user is None:
         return
 
-    fact = " ".join(context.args).strip()
-    if not fact:
-        await message.reply_text("Укажите точный текст факта: /forget Я предпочитаю чай")
+    store: MemoryStore = context.application.bot_data["memory_store"]
+    query = " ".join(context.args).strip()
+    if not query:
+        await message.reply_text(
+            "Укажите номер факта из /memory или его точный текст: /forget 2"
+        )
         return
 
-    store: MemoryStore = context.application.bot_data["memory_store"]
-    removed = store.forget_fact(user.id, fact)
+    if query.isdigit():
+        removed_fact = store.forget_fact_by_index(user.id, int(query))
+        if removed_fact is None:
+            await message.reply_text("Факта с таким номером нет. Список: /memory")
+        else:
+            await message.reply_text(f"Удалил факт: {removed_fact}")
+        return
+
+    removed = store.forget_fact(user.id, query)
     response = "Факт удалён из долгой памяти." if removed else "Такой факт не найден."
     await message.reply_text(response)
 
@@ -121,11 +140,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     store: MemoryStore = context.application.bot_data["memory_store"]
+    llm: LLMClient = context.application.bot_data["llm_client"]
+
+    history = store.get_recent_messages(user.id)
+    facts = store.get_facts(user.id)
     store.add_message(user.id, "user", message.text)
-    response = (
-        "Запомнил в короткой памяти. Чтобы сохранить это надолго, "
-        "используйте /remember <факт>. Посмотреть память: /memory."
-    )
+
+    response = None
+    if llm.available:
+        response = llm.generate(build_chat_messages(history, facts, message.text))
+    if response is None:
+        response = NO_LLM_RESPONSE
+
     store.add_message(user.id, "assistant", response)
     await message.reply_text(response)
 
@@ -138,14 +164,17 @@ def main() -> None:
             "Не задан TELEGRAM_BOT_TOKEN. Создайте .env по образцу .env.example."
         )
 
-    short_memory_limit = int(os.getenv("SHORT_MEMORY_LIMIT", "12"))
+    short_memory_limit = int(os.getenv("SHORT_MEMORY_LIMIT", "10"))
     database_path = Path(os.getenv("MEMORY_DB_PATH", "data/memory.sqlite3"))
     if not database_path.is_absolute():
         database_path = PROJECT_DIR / database_path
 
     store = MemoryStore(database_path, short_memory_limit)
+    llm_client = LLMClient()
+
     application = Application.builder().token(token).build()
     application.bot_data["memory_store"] = store
+    application.bot_data["llm_client"] = llm_client
 
     private_chat = filters.ChatType.PRIVATE
     application.add_handler(CommandHandler("start", start, filters=private_chat))
